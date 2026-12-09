@@ -1,0 +1,52 @@
+# Проверка сервера WB-Next каждые 5 минут (чаще GitHub не запускает).
+# Сервер не отвечает (после повторной попытки) → открывается issue «Сервер WB-Next не отвечает» (письмо владельцу репозитория)
+# и, если заданы секреты TG_TOKEN и TG_CHAT, сообщение в Telegram. Сервер снова отвечает → issue закрывается, в Telegram «снова отвечает».
+name: monitor
+on:
+  schedule:
+    - cron: '*/5 * * * *'
+  workflow_dispatch:
+permissions:
+  issues: write
+concurrency: { group: monitor, cancel-in-progress: false }
+jobs:
+  health:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          TG_TOKEN: ${{ secrets.TG_TOKEN }}
+          TG_CHAT: ${{ secrets.TG_CHAT }}
+          URLS: https://wbnext.ampeklab.com/api/health https://wbnext.ampeklab.com/m/
+        shell: bash
+        run: |
+          set -u
+          TITLE='Сервер WB-Next не отвечает'
+          tg() { if [ -n "$TG_TOKEN" ] && [ -n "$TG_CHAT" ]; then curl -s -m 15 "https://api.telegram.org/bot$TG_TOKEN/sendMessage" --data-urlencode "chat_id=$TG_CHAT" --data-urlencode "text=$1" >/dev/null || true; fi; }
+          probe() {  # $1 url → nothing if fine, else the reason
+            local code; code=$(curl -s -o /tmp/body -w '%{http_code}' -m 20 "$1") || { echo "$1: нет связи"; return; }
+            [ "$code" = 200 ] || { echo "$1: HTTP $code"; return; }
+            case "$1" in */api/health) if grep -q '"ok":false' /tmp/body; then echo "$1: ok=false"; fi;; esac
+          }
+          bad=''
+          for u in $URLS; do
+            r=$(probe "$u"); if [ -n "$r" ]; then sleep 20; r=$(probe "$u"); fi   # one retry: a restart takes a few seconds
+            if [ -n "$r" ]; then bad="$bad$r"$'\n'; fi
+          done
+          open=$(gh api "repos/$REPO/issues?state=open&labels=server-down" --jq '.[0].number // empty')
+          when=$(TZ=Europe/Chisinau date '+%d.%m %H:%M')
+          if [ -n "$bad" ]; then
+            echo "::warning::$bad"
+            if [ -z "$open" ]; then
+              gh api "repos/$REPO/labels" -f name=server-down -f color=d73a4a >/dev/null 2>&1 || true
+              gh api "repos/$REPO/issues" -f title="$TITLE" -f body="$when (Кишинёв)"$'\n\n'"$bad" -f 'labels[]=server-down' >/dev/null
+              tg "WB-Next: сервер не отвечает, $when"$'\n'"$bad"
+            fi
+          elif [ -n "$open" ]; then
+            gh api "repos/$REPO/issues/$open/comments" -f body="Снова отвечает: $when (Кишинёв)" >/dev/null
+            gh api -X PATCH "repos/$REPO/issues/$open" -f state=closed >/dev/null
+            tg "WB-Next: сервер снова отвечает, $when"
+          fi
